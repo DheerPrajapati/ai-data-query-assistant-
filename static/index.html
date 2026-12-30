@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Data Query Assistant</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d5dade, #3a4248); --soft: light-dark(#f1f4f5, #20272b); --dim: light-dark(#56636b, #a3b0b7); --accent: light-dark(#0b6b5d, #55c7b4); }
+  * { box-sizing: border-box; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; background: light-dark(#fff, #161b1e); color: light-dark(#182025, #e8edef); }
+  h1 { font-size: 26px; margin: 0; } h2 { font-size: 18px; margin: 32px 0 8px; } p { margin: 4px 0 16px; }
+  .dim { color: var(--dim); font-size: 14px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button, input[type=text], input[type=file] { font: inherit; padding: 9px 14px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
+  input[type=text] { flex: 1; min-width: 220px; }
+  button { cursor: pointer; } button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #10201d); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; max-height: 420px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { background: var(--soft); position: sticky; top: 0; } td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  pre { background: var(--soft); padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 14px; white-space: pre-wrap; }
+  #status { min-height: 24px; margin: 12px 0; } #status.error { color: light-dark(#a92b1d, #ff9b8d); }
+</style>
+<h1>AI Data Query Assistant</h1>
+<p class="dim">Upload a messy file, then ask about it in plain English. Column names and a few sample values are sent to the LLM; the full file is not.</p>
+<div class="row">
+  <input type="file" id="file" aria-label="Data file" accept=".csv,.tsv,.txt,.xlsx,.xlsm,.json,.jsonl,.ndjson">
+  <button id="sample">Try the sample flights file</button>
+</div>
+<div id="status" role="status"></div>
+<main id="main" hidden>
+  <form id="form" class="row">
+    <input type="text" id="question" aria-label="Question" maxlength="1000" required placeholder="What is the most delayed flight?">
+    <button class="primary" id="ask">Ask</button>
+  </form>
+  <section id="answer"></section>
+  <section id="schema"></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let datasetId;
+
+// Text goes in through textContent only, so file contents can't inject HTML.
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function table(headers, rows) {
+  const t = el("table"), head = t.createTHead().insertRow(), body = t.createTBody();
+  headers.forEach(h => head.append(el("th", h)));
+  rows.forEach(r => {
+    const tr = body.insertRow();
+    r.forEach(v => tr.append(el("td", v === null ? "—" : String(v), typeof v === "number" ? "num" : "")));
+  });
+  const box = el("div", null, "scroll");
+  box.append(t);
+  return box;
+}
+function status(text, error = false) { $("status").textContent = text; $("status").className = error ? "error" : ""; }
+
+async function call(url, options) {
+  const response = await fetch(url, options);
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : "Something went wrong.");
+  return body;
+}
+
+async function upload(file) {
+  const form = new FormData();
+  form.append("file", file);
+  status("Reading the file…");
+  try {
+    const data = await call("/api/datasets", { method: "POST", body: form });
+    datasetId = data.id;
+    $("answer").replaceChildren();
+    $("schema").replaceChildren(...data.tables.flatMap(t => [
+      el("h2", `${t.name}: ${t.row_count.toLocaleString()} rows`),
+      ...t.notes.map(n => el("div", n, "dim")),
+      table(["Column", "Type", "Unit", "Empty", "Samples", "Notes"],
+        t.columns.map(c => [c.name, c.type, c.unit, c.nulls, c.samples.slice(0, 3).join(", "), c.notes.join("; ")])),
+    ]));
+    $("main").hidden = false;
+    status(`Loaded ${file.name}.`);
+    $("question").focus();
+  } catch (e) { status(e.message, true); }
+}
+
+$("file").onchange = e => e.target.files[0] && upload(e.target.files[0]);
+$("sample").onclick = async () => upload(new File([await (await fetch("/api/sample")).blob()], "messy_flights.csv"));
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  $("ask").disabled = true;
+  $("answer").replaceChildren();
+  status("Writing and running a query…");
+  try {
+    const a = await call(`/api/datasets/${datasetId}/ask`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: $("question").value }),
+    });
+    status(a.attempts > 1 ? `Answered after ${a.attempts} attempts.` : "Answered.");
+    $("answer").replaceChildren(
+      el("h2", "Result"),
+      a.rows.length ? table(a.columns, a.rows) : el("p", "The query ran but matched no rows."),
+      ...(a.truncated ? [el("p", "Showing the first 500 rows.", "dim")] : []),
+      el("h2", "SQL"), el("pre", a.sql));
+  } catch (e) { status(e.message, true); }
+  $("ask").disabled = false;
+};
+</script>
+</html>
